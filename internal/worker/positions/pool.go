@@ -3,7 +3,9 @@ package positions
 import (
 	"container/heap"
 	"context"
+	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -16,11 +18,12 @@ import (
 )
 
 type Config struct {
-	StaleAfter     time.Duration
-	Workers        int
-	QueueSize      int
-	BatchSize      int
-	RequestTimeout time.Duration
+	StaleAfter      time.Duration
+	Workers         int
+	QueueSize       int
+	BatchSize       int
+	RequestTimeout  time.Duration
+	RequestInterval time.Duration
 }
 
 const (
@@ -43,6 +46,7 @@ type Pool struct {
 	logger     *slog.Logger
 	ticker     Ticker
 	queue      taskQueue
+	pacer      *pacer
 
 	mu        sync.Mutex
 	pending   map[uuid.UUID]*task
@@ -60,6 +64,7 @@ func New(cfg Config, repository repository, gateway gateway, metrics metrics, lo
 		cfg: cfg, repository: repository, gateway: gateway, metrics: metrics,
 		logger: logger, ticker: ticker, queue: make(taskQueue, 0, cfg.QueueSize),
 		pending: make(map[uuid.UUID]*task), done: make(chan struct{}),
+		pacer: newPacer(cfg.RequestInterval),
 	}
 	p.available = sync.NewCond(&p.mu)
 	return p
@@ -247,29 +252,49 @@ func (p *Pool) work(ctx context.Context) {
 			return
 		}
 		p.process(ctx, job)
-		p.mu.Lock()
-		p.active--
-		// Cancel выполняющегося запроса может разрешить новую постановку того же ID.
-		if p.pending[job.trip.ID] == job {
-			delete(p.pending, job.trip.ID)
-		}
-		p.mu.Unlock()
+	}
+}
+
+func (p *Pool) complete(job *task) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.active--
+	// Cancel выполняющегося запроса может разрешить новую постановку того же ID.
+	if p.pending[job.trip.ID] == job {
+		delete(p.pending, job.trip.ID)
 	}
 }
 
 func (p *Pool) process(ctx context.Context, job *task) {
-	ctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
-	defer cancel()
+	defer p.complete(job)
 	ctx, span := otel.Tracer("tripgo/positions").Start(ctx, "positions.request",
 		trace.WithNewRoot(), trace.WithLinks(trace.Link{SpanContext: job.link}))
 	defer span.End()
 	start := time.Now()
-	result := "success"
+	result := "cancelled"
+	defer func() {
+		if value := recover(); value != nil {
+			result = "panic"
+			err := fmt.Errorf("request position panic: %v", value)
+			span.RecordError(err)
+			span.SetStatus(codes.Error, "request position panic")
+			p.logger.ErrorContext(ctx, "request position panic recovered",
+				"trip_id", job.trip.ID, "error", err, "stack", string(debug.Stack()))
+		}
+		p.metrics.Request(ctx, result, time.Since(start))
+	}()
+	// Ограничение общее для всех воркеров; ожидание не расходует HTTP-таймаут.
+	if err := p.pacer.wait(ctx); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
+	defer cancel()
+	start = time.Now()
+	result = "success"
 	if err := p.gateway.RequestPosition(ctx, job.trip.DriverID, job.trip.ID); err != nil {
 		result = "error"
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "request position")
 		p.logger.WarnContext(ctx, "request position failed", "trip_id", job.trip.ID, "error", err)
 	}
-	p.metrics.Request(ctx, result, time.Since(start))
 }

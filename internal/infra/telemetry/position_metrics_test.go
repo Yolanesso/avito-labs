@@ -17,6 +17,7 @@ const (
 	resultError     = "error"
 	resultCancelled = "cancelled"
 	resultDropped   = "dropped"
+	resultPanic     = "panic"
 	requestsMetric  = "tripgo.position_requests"
 )
 
@@ -51,7 +52,7 @@ func TestPositionMetrics(t *testing.T) {
 	for _, result := range []string{"queued", "duplicate", "dropped"} {
 		m.Check(ctx, result)
 	}
-	for _, result := range []string{resultSuccess, resultError, resultCancelled, resultDropped} {
+	for _, result := range []string{resultSuccess, resultError, resultCancelled, resultDropped, resultPanic} {
 		m.Request(ctx, result, 100*time.Millisecond)
 	}
 	var data metricdata.ResourceMetrics
@@ -74,14 +75,14 @@ func TestPositionMetrics(t *testing.T) {
 					t.Errorf("%s: gauge = %+v", m.Name, value)
 				}
 			case metricdata.Histogram[float64]:
-				if len(value.DataPoints) != 2 {
+				if len(value.DataPoints) != 3 {
 					t.Errorf("duration should only include actual requests: %+v", value)
 				}
 				for _, point := range value.DataPoints {
 					if point.Count != 1 || point.Sum != 0.1 {
 						t.Errorf("wrong duration: %+v", point)
 					}
-					assertMetricResult(t, point.Attributes, resultSuccess, resultError)
+					assertMetricResult(t, point.Attributes, resultSuccess, resultError, resultPanic)
 				}
 			case metricdata.Histogram[int64]:
 				if len(value.DataPoints) != 1 || value.DataPoints[0].Count != 2 ||
@@ -112,7 +113,7 @@ func assertPositionCounter(t *testing.T, name string, value metricdata.Sum[int64
 	case "tripgo.positions.saved":
 		want = 1
 	case requestsMetric:
-		want = 4
+		want = 5
 	}
 	if len(value.DataPoints) != want {
 		t.Errorf("%s: points = %d, want %d", name, len(value.DataPoints), want)
@@ -122,7 +123,7 @@ func assertPositionCounter(t *testing.T, name string, value metricdata.Sum[int64
 			t.Errorf("%s: count = %d", name, point.Value)
 		}
 		if name == requestsMetric {
-			assertMetricResult(t, point.Attributes, resultSuccess, resultError, resultCancelled, resultDropped)
+			assertMetricResult(t, point.Attributes, resultSuccess, resultError, resultCancelled, resultDropped, resultPanic)
 		}
 	}
 }

@@ -7,7 +7,10 @@ import (
 	"time"
 )
 
-const positionBatchSizeEnv = "POSITION_SCAN_BATCH_SIZE"
+const (
+	positionBatchSizeEnv   = "POSITION_SCAN_BATCH_SIZE"
+	pushRequestIntervalEnv = "PUSH_REQUEST_INTERVAL"
+)
 
 type Config struct {
 	HTTPAddr        string
@@ -26,13 +29,14 @@ type HTTPTimeouts struct {
 }
 
 type PositionsConfig struct {
-	CheckInterval  time.Duration
-	StaleAfter     time.Duration
-	Workers        int
-	QueueSize      int
-	BatchSize      int
-	PushHTTPURL    string
-	RequestTimeout time.Duration
+	CheckInterval   time.Duration
+	StaleAfter      time.Duration
+	Workers         int
+	QueueSize       int
+	BatchSize       int
+	PushHTTPURL     string
+	RequestTimeout  time.Duration
+	RequestInterval time.Duration
 }
 
 type DatabaseConfig struct {
@@ -154,6 +158,7 @@ func loadPositions() (PositionsConfig, error) {
 		{"POSITION_CHECK_INTERVAL", "30s", &cfg.CheckInterval},
 		{"POSITION_STALE_AFTER", "60s", &cfg.StaleAfter},
 		{"PUSH_REQUEST_TIMEOUT", "1s", &cfg.RequestTimeout},
+		{pushRequestIntervalEnv, "100ms", &cfg.RequestInterval},
 	} {
 		value := envOrDefault(field.name, field.fallback)
 		*field.target, err = time.ParseDuration(value)

@@ -128,7 +128,7 @@ func run() error {
 	positions := positionworker.New(positionworker.Config{
 		StaleAfter: cfg.Positions.StaleAfter, Workers: cfg.Positions.Workers,
 		QueueSize: cfg.Positions.QueueSize, RequestTimeout: cfg.Positions.RequestTimeout,
-		BatchSize: cfg.Positions.BatchSize,
+		BatchSize: cfg.Positions.BatchSize, RequestInterval: cfg.Positions.RequestInterval,
 	}, tripRepository, pushClient, positionMetrics, logger,
 		ticker)
 	registration, err := positionMetrics.ObservePool(positions.Stats)

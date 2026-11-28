@@ -1,17 +1,22 @@
 package positions
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -280,6 +285,147 @@ func TestPushErrorDoesNotStopWorker(t *testing.T) {
 	f.start(t, context.Background())
 	assertResult(t, f.requests, "error")
 	assertResult(t, f.requests, "success")
+}
+
+func TestPushPanicIsLoggedAndWorkerContinues(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value any
+	}{
+		{"string", "broken push"},
+		{"error", errors.New("broken push")},
+		{"nil", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, 1, 2)
+			var logs bytes.Buffer
+			f.pool.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+			first, second := staleTrip(), staleTrip()
+			f.pool.enqueue(first, trace.SpanContext{})
+			f.pool.enqueue(second, trace.SpanContext{})
+			gomock.InOrder(
+				f.gateway.EXPECT().RequestPosition(gomock.Any(), first.DriverID, first.ID).
+					DoAndReturn(func(context.Context, uuid.UUID, uuid.UUID) error { panic(tc.value) }),
+				f.gateway.EXPECT().RequestPosition(gomock.Any(), second.DriverID, second.ID).Return(nil),
+				f.gateway.EXPECT().RequestPosition(gomock.Any(), first.DriverID, first.ID).Return(nil),
+			)
+			f.start(t, context.Background())
+			assertResult(t, f.requests, "panic")
+			assertResult(t, f.requests, "success")
+			// Восстановление освобождает дедупликацию; поездку можно опросить снова.
+			if result, _ := f.pool.enqueue(first, trace.SpanContext{}); result != resultQueued {
+				t.Fatalf("requeue after panic = %s", result)
+			}
+			assertResult(t, f.requests, "success")
+			if err := f.pool.Shutdown(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if queued, active := f.pool.Stats(); queued != 0 || active != 0 || len(f.pool.pending) != 0 {
+				t.Fatalf("after panic: queued = %d, active = %d, pending = %d", queued, active, len(f.pool.pending))
+			}
+			select {
+			case result := <-f.requests:
+				t.Fatalf("task counted twice: %s", result)
+			default:
+			}
+			decoder := json.NewDecoder(&logs)
+			found := false
+			for decoder.More() {
+				var entry map[string]any
+				if err := decoder.Decode(&entry); err != nil {
+					t.Fatal(err)
+				}
+				if entry["msg"] == "request position panic recovered" {
+					found = true
+					errorText, _ := entry["error"].(string)
+					stack, _ := entry["stack"].(string)
+					if entry["level"] != "ERROR" || entry["trip_id"] != first.ID.String() ||
+						errorText == "" || !strings.Contains(stack, "runtime/debug.Stack") {
+						t.Errorf("incomplete panic log: %+v", entry)
+					}
+				}
+			}
+			if !found {
+				t.Fatal("missing panic log")
+			}
+		})
+	}
+}
+
+func TestPushPanicMarksWorkerSpanAsError(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+	old := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	defer otel.SetTracerProvider(old)
+	defer func() {
+		if err := provider.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}()
+	f := newFixture(t, 1, 1)
+	f.pool.enqueue(staleTrip(), trace.SpanContext{})
+	f.gateway.EXPECT().RequestPosition(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(context.Context, uuid.UUID, uuid.UUID) error { panic("broken push") })
+	f.start(t, context.Background())
+	assertResult(t, f.requests, "panic")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := f.pool.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	spans := exporter.GetSpans()
+	if len(spans) != 1 || spans[0].Name != "positions.request" ||
+		spans[0].Status.Code != codes.Error || len(spans[0].Events) != 1 {
+		t.Fatalf("missing panic error in worker span: %+v", spans)
+	}
+}
+
+func TestPacingDoesNotConsumeRequestTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, 2, 2)
+		f.pool.pacer = newPacer(2 * time.Second) // Больше HTTP-таймаута в 1 секунду.
+		for range 2 {
+			f.pool.enqueue(staleTrip(), trace.SpanContext{})
+		}
+		f.gateway.EXPECT().RequestPosition(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, _, _ uuid.UUID) error {
+				deadline, ok := ctx.Deadline()
+				if !ok || time.Until(deadline) != time.Second {
+					t.Errorf("HTTP timeout includes pacing: deadline = %s, ok = %v", deadline, ok)
+				}
+				return ctx.Err()
+			}).Times(2)
+		f.pool.Start(context.Background())
+		assertResult(t, f.requests, "success")
+		assertResult(t, f.requests, "success")
+		if err := f.pool.Shutdown(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestShutdownCancelsPacingWithoutSending(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, 1, 2)
+		f.pool.pacer = newPacer(time.Hour)
+		first, second := staleTrip(), staleTrip()
+		f.pool.enqueue(first, trace.SpanContext{})
+		f.pool.enqueue(second, trace.SpanContext{})
+		f.gateway.EXPECT().RequestPosition(gomock.Any(), first.DriverID, first.ID).Return(nil)
+		f.pool.Start(context.Background())
+		assertResult(t, f.requests, "success")
+		synctest.Wait()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := f.pool.Shutdown(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("shutdown error = %v", err)
+		}
+		assertResult(t, f.requests, "cancelled")
+		if queued, active := f.pool.Stats(); queued != 0 || active != 0 {
+			t.Fatalf("after shutdown: queued = %d, active = %d", queued, active)
+		}
+	})
 }
 
 func TestShutdownDeadlineCancelsInflightAndDiscardsRemaining(t *testing.T) {

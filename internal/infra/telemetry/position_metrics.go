@@ -85,7 +85,7 @@ func (m *PositionMetrics) Check(ctx context.Context, result string) {
 func (m *PositionMetrics) Request(ctx context.Context, result string, duration time.Duration) {
 	options := metric.WithAttributes(attribute.String("result", result))
 	m.requests.Add(ctx, 1, options)
-	if result == "success" || result == "error" {
+	if result == "success" || result == "error" || result == "panic" {
 		m.duration.Record(ctx, duration.Seconds(), options)
 	}
 }
