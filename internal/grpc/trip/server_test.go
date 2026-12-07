@@ -38,7 +38,6 @@ func TestMethods(t *testing.T) {
 				ctrl := gomock.NewController(t)
 				trips, positions := NewMocktripService(ctrl), NewMockpositionService(ctrl)
 				server := New(trips, positions)
-				// Wrapped errors must map just like the original domain error.
 				err := scenario.err
 				if err != nil {
 					err = fmt.Errorf("operation: %w", err)

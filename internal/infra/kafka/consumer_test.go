@@ -40,7 +40,7 @@ func TestPartitionOrderAndIndependence(t *testing.T) {
 	commit.EXPECT().CommitRecords(gomock.Any(), second).Return(nil)
 	handler.EXPECT().Handle(gomock.Any(), other).DoAndReturn(func(context.Context, *kgo.Record) error {
 		<-entered
-		close(release) // This partition progresses while the first one is blocked.
+		close(release)
 		return nil
 	})
 	commit.EXPECT().CommitRecords(gomock.Any(), other).Return(nil)

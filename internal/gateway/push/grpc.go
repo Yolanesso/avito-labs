@@ -46,7 +46,6 @@ func (c *GRPCClient) RequestPosition(ctx context.Context, driverID, tripID uuid.
 		Data: map[string]string{"trip_id": tripID.String()},
 	})
 	if err != nil {
-		// The worker logs the failure itself; this Debug entry adds the distinct gRPC code.
 		c.logger.DebugContext(ctx, "push gRPC failed", "rpc.grpc.status_code", status.Code(err).String())
 		return fmt.Errorf("push gRPC %s: %w", status.Code(err), err)
 	}

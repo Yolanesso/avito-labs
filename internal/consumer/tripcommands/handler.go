@@ -71,7 +71,6 @@ func New(c creator, inbox create.Inbox, p publisher, m metrics, logger *slog.Log
 	return &Handler{creator: c, inbox: inbox, publisher: p, metrics: m, logger: logger, dlq: dlq, timeout: timeout}
 }
 
-// Handle returns nil only when the command succeeded, was a duplicate, or reached the DLQ.
 func (h *Handler) Handle(ctx context.Context, record *kgo.Record) error {
 	ctx = propagation.TraceContext{}.Extract(ctx, kafka.HeaderCarrier{Record: record})
 	ctx, span := otel.Tracer("tripgo/kafka").Start(ctx, "consume", trace.WithSpanKind(trace.SpanKindConsumer),
@@ -118,7 +117,6 @@ func (h *Handler) deadLetter(ctx context.Context, record *kgo.Record, cause erro
 	} {
 		headers.Set(key, value)
 	}
-	// Publishing has its own broker timeout. Even a timed-out business operation must reach DLQ.
 	if err := h.publisher.Publish(ctx, copyRecord); err != nil {
 		return fmt.Errorf("send command to DLQ: %w", err)
 	}

@@ -69,7 +69,6 @@ func ServerInterceptors(logger *slog.Logger) ([]grpc.UnaryServerInterceptor, err
 	recovery := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (result any, err error) {
 		defer func() {
 			if value := recover(); value != nil {
-				// Logging interceptor records the error once, including the stack.
 				err = &rpcPanic{message: fmt.Sprintf("panic: %v\n%s", value, debug.Stack())}
 			}
 		}()

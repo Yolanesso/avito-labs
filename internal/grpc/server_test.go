@@ -106,7 +106,6 @@ func TestHealthReflectionAndRecover(t *testing.T) {
 	if err := stream.CloseSend(); err != nil {
 		t.Fatal(err)
 	}
-	// Drain the reflection stream before graceful shutdown.
 	for {
 		if _, err := stream.Recv(); err != nil {
 			break

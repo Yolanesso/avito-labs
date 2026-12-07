@@ -232,7 +232,6 @@ func run() error {
 
 	shutdownContext, cancelShutdown := shutdown()
 	defer cancelShutdown()
-	// Stop both transports before draining background components and closing clients.
 	serverErr = errors.Join(serverErr, shutdownTransports(shutdownContext, server, grpcServer, logger))
 	if err := consumer.Shutdown(shutdownContext); err != nil {
 		logger.Error("consumer shutdown deadline exceeded", "error", err)

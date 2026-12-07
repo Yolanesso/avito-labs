@@ -43,8 +43,6 @@ func (u *UseCase) Run(ctx context.Context, input Input) (trip.Trip, error) {
 	return value, err
 }
 
-// RunCommand claims the inbox entry before creating the trip, in the same transaction.
-// The deferred FK is checked at commit, once the new trip exists.
 func (u *UseCase) RunCommand(ctx context.Context, input Input, commandID uuid.UUID, inbox Inbox) (trip.Trip, bool, error) {
 	if inbox == nil {
 		return trip.Trip{}, false, fmt.Errorf("command inbox is required")

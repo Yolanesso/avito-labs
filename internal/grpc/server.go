@@ -53,7 +53,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
-		// Force-stop only after the common graceful shutdown budget expires.
 		s.server.Stop()
 		<-done
 		return ctx.Err()

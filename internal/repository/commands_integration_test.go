@@ -57,7 +57,7 @@ func TestConcurrentInboxAndRollback(t *testing.T) {
 		t.Fatal("expected one creation and one duplicate")
 	}
 	failedCommand := uuid.New()
-	_, _, err = u.RunCommand(ctx, input, failedCommand, repo) // same busy driver: inbox claim must roll back
+	_, _, err = u.RunCommand(ctx, input, failedCommand, repo)
 	if err == nil {
 		t.Fatal("expected driver conflict")
 	}

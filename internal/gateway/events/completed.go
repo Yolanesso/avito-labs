@@ -35,7 +35,6 @@ func New(p publisher, m metrics, logger *slog.Logger, topic string) *Producer {
 	return &Producer{publisher: p, metrics: m, logger: logger, topic: topic}
 }
 
-// Completed handles errors here, never undoing a committed trip.
 func (p *Producer) Completed(ctx context.Context, t trip.Trip) {
 	event := CompletedEvent{
 		EventID: uuid.New(), EventType: "trip.completed", TripID: t.ID, UserID: t.UserID, DriverID: t.DriverID,

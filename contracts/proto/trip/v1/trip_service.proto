@@ -62,7 +62,6 @@ message AddPositionRequest {
 }
 message ListPositionsRequest {
   string trip_id = 1;
-  // Pagination/filtering are not part of the HTTP API; reserve the draft fields.
   reserved 2, 3, 4;
   reserved "from", "to", "limit";
 }
