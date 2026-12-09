@@ -44,7 +44,6 @@ func TestPositionsConfig(t *testing.T) {
 		{positionBatchSizeEnv, "0"},
 		{positionBatchSizeEnv, "-1"},
 		{positionBatchSizeEnv, invalidValue},
-		{"PUSH_HTTP_URL", ""},
 	} {
 		t.Run(tc.name+"="+tc.value, func(t *testing.T) {
 			t.Setenv(tc.name, tc.value)

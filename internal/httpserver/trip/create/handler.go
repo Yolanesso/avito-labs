@@ -6,8 +6,6 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/google/uuid"
-
 	api "github.com/Yolanesso/avito-labs/internal/generated"
 	"github.com/Yolanesso/avito-labs/internal/httpserver/response"
 	"github.com/Yolanesso/avito-labs/internal/model"
@@ -35,26 +33,6 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 		response.InvalidRequest(w, r, "Request body must contain one JSON object")
 		return
 	}
-	if request.UserId == uuid.Nil {
-		response.InvalidRequest(w, r, "user_id must not be empty")
-		return
-	}
-	if request.DriverId == uuid.Nil {
-		response.InvalidRequest(w, r, "driver_id must not be empty")
-		return
-	}
-	if !coordinatesAreValid(request.StartPoint) {
-		response.InvalidRequest(w, r, "start_point contains invalid coordinates")
-		return
-	}
-	if !coordinatesAreValid(request.EndPoint) {
-		response.InvalidRequest(w, r, "end_point contains invalid coordinates")
-		return
-	}
-	if request.Price < 0 {
-		response.InvalidRequest(w, r, "price must not be negative")
-		return
-	}
 
 	input := service.CreateTripInput{
 		UserID:   request.UserId,
@@ -69,6 +47,10 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 		},
 		Price: request.Price,
 	}
+	if err := input.Validate(); err != nil {
+		response.InvalidRequest(w, r, err.Error())
+		return
+	}
 
 	value, err := h.service.Create(r.Context(), input)
 	if err != nil {
@@ -77,14 +59,4 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Location", "/api/v1/trips/"+value.ID.String())
 	response.JSON(w, http.StatusCreated, response.TripToAPI(value))
-}
-
-func coordinatesAreValid(coordinates api.Coordinates) bool {
-	if coordinates.Latitude < -90 || coordinates.Latitude > 90 {
-		return false
-	}
-	if coordinates.Longitude < -180 || coordinates.Longitude > 180 {
-		return false
-	}
-	return true
 }

@@ -6,20 +6,30 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net"
 	"net/http"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/Yolanesso/avito-labs/internal/config"
+	"github.com/Yolanesso/avito-labs/internal/consumer/tripcommands"
 	"github.com/Yolanesso/avito-labs/internal/database"
+	"github.com/Yolanesso/avito-labs/internal/gateway/events"
 	"github.com/Yolanesso/avito-labs/internal/gateway/push"
+	grpcserver "github.com/Yolanesso/avito-labs/internal/grpc"
+	grpctrip "github.com/Yolanesso/avito-labs/internal/grpc/trip"
 	"github.com/Yolanesso/avito-labs/internal/httpserver"
 	positionhttp "github.com/Yolanesso/avito-labs/internal/httpserver/trip/positions"
+	"github.com/Yolanesso/avito-labs/internal/infra/kafka"
 	"github.com/Yolanesso/avito-labs/internal/infra/telemetry"
 	"github.com/Yolanesso/avito-labs/internal/repository"
 	"github.com/Yolanesso/avito-labs/internal/service"
 	"github.com/Yolanesso/avito-labs/internal/txmanager"
+	"github.com/Yolanesso/avito-labs/internal/usecase/trip/create"
 	positionusecase "github.com/Yolanesso/avito-labs/internal/usecase/trip/positions"
 	positionworker "github.com/Yolanesso/avito-labs/internal/worker/positions"
 )
@@ -114,7 +124,30 @@ func run() error {
 		}
 	}()
 
-	pushClient, err := push.New(cfg.Positions.PushHTTPURL, cfg.Positions.RequestTimeout)
+	eventMetrics, err := telemetry.NewEventMetrics()
+	if err != nil {
+		return fmt.Errorf("init event metrics: %w", err)
+	}
+	publisher, err := kafka.NewPublisher(cfg.Broker, eventMetrics)
+	if err != nil {
+		return err
+	}
+	defer publisher.Close()
+	tripService.SetEvents(events.New(publisher, eventMetrics, logger, cfg.Broker.EventsTopic))
+	lagRegistration, err := eventMetrics.ObserveLag(publisher)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := lagRegistration.Unregister(); err != nil {
+			logger.Error("unregister consumer lag", "error", err)
+		}
+	}()
+	commandHandler := tripcommands.New(create.New(tripRepository, transactionManager, tripMetrics),
+		tripRepository, publisher, eventMetrics, logger, cfg.Broker.DLQTopic, cfg.Broker.ProcessTimeout)
+	consumer := kafka.NewConsumer(cfg.Broker, commandHandler, logger)
+
+	pushClient, err := newPushClient(cfg.Positions, logger)
 	if err != nil {
 		return fmt.Errorf("init push client: %w", err)
 	}
@@ -140,7 +173,18 @@ func run() error {
 			logger.Error("unregister position metrics", "error", err)
 		}
 	}()
-	positions.Start(context.Background())
+	positionUseCase := positionusecase.New(tripRepository, transactionManager, positions, positionMetrics)
+	grpcServer, err := grpcserver.New(logger, grpctrip.New(tripService, positionUseCase))
+	if err != nil {
+		return err
+	}
+	listenCtx, cancelListen := context.WithTimeout(context.Background(), cfg.Database.ConnectTimeout)
+	listener, err := (&net.ListenConfig{}).Listen(listenCtx, "tcp", cfg.GRPCAddr)
+	cancelListen()
+	if err != nil {
+		return fmt.Errorf("listen gRPC: %w", err)
+	}
+	defer listener.Close()
 
 	handler := httpserver.NewHandler(
 		pool.Ping,
@@ -148,7 +192,7 @@ func run() error {
 		tripService,
 	)
 	handler.SetPositions(positionhttp.New(
-		positionusecase.New(tripRepository, transactionManager, positions, positionMetrics),
+		positionUseCase,
 		time.Now,
 	))
 	server := httpserver.New(cfg.HTTPAddr, handler, logger, httpserver.Timeouts{
@@ -156,10 +200,16 @@ func run() error {
 		WriteTimeout: cfg.HTTPTimeouts.WriteTimeout, IdleTimeout: cfg.HTTPTimeouts.IdleTimeout,
 	})
 
-	serverErrors := make(chan error, 1)
+	positions.Start(context.Background())
+	consumer.Start(context.Background())
+	serverErrors := make(chan error, 2)
 	go func() {
 		logger.Info("trip-service listening", "addr", cfg.HTTPAddr)
 		serverErrors <- server.ListenAndServe()
+	}()
+	go func() {
+		logger.Info("gRPC server listening", "addr", cfg.GRPCAddr)
+		serverErrors <- grpcServer.Serve(listener)
 	}()
 
 	signalContext, stop := signal.NotifyContext(
@@ -173,7 +223,7 @@ func run() error {
 	select {
 	case err := <-serverErrors:
 		if !errors.Is(err, http.ErrServerClosed) {
-			serverErr = fmt.Errorf("HTTP server: %w", err)
+			serverErr = fmt.Errorf("server: %w", err)
 		}
 
 	case <-signalContext.Done():
@@ -182,13 +232,10 @@ func run() error {
 
 	shutdownContext, cancelShutdown := shutdown()
 	defer cancelShutdown()
-	// Порядок важен: HTTP -> сканер -> очередь и воркеры -> клиенты и БД (defer).
-	if err := server.Shutdown(shutdownContext); err != nil {
-		logger.Error("HTTP shutdown deadline exceeded", "error", err)
+	serverErr = errors.Join(serverErr, shutdownTransports(shutdownContext, server, grpcServer, logger))
+	if err := consumer.Shutdown(shutdownContext); err != nil {
+		logger.Error("consumer shutdown deadline exceeded", "error", err)
 		serverErr = errors.Join(serverErr, err)
-		if closeErr := server.Close(); closeErr != nil {
-			logger.Error("force close HTTP server", "error", closeErr)
-		}
 	}
 	if err := positions.Shutdown(shutdownContext); err != nil {
 		logger.Error("position shutdown deadline exceeded", "error", err)
@@ -197,4 +244,43 @@ func run() error {
 
 	logger.Info("trip-service stopped")
 	return serverErr
+}
+
+func shutdownTransports(ctx context.Context, server *http.Server, grpcServer *grpcserver.Server, logger *slog.Logger) error {
+	var wg sync.WaitGroup
+	shutdownErrors := make(chan error, 2)
+	wg.Go(func() {
+		if err := server.Shutdown(ctx); err != nil {
+			logger.Error("HTTP shutdown deadline exceeded", "error", err)
+			shutdownErrors <- err
+			if closeErr := server.Close(); closeErr != nil {
+				logger.Error("force close HTTP server", "error", closeErr)
+			}
+		}
+	})
+	wg.Go(func() {
+		if err := grpcServer.Shutdown(ctx); err != nil {
+			logger.Error("gRPC shutdown deadline exceeded", "error", err)
+			shutdownErrors <- err
+		}
+	})
+	wg.Wait()
+	close(shutdownErrors)
+	var result error
+	for err := range shutdownErrors {
+		result = errors.Join(result, err)
+	}
+	return result
+}
+
+type pushGateway interface {
+	RequestPosition(context.Context, uuid.UUID, uuid.UUID) error
+	Close()
+}
+
+func newPushClient(cfg config.PositionsConfig, logger *slog.Logger) (pushGateway, error) {
+	if cfg.PushTransport == "http" {
+		return push.New(cfg.PushHTTPURL, cfg.RequestTimeout)
+	}
+	return push.NewGRPC(cfg.PushGRPCAddr, cfg.RequestTimeout, logger)
 }

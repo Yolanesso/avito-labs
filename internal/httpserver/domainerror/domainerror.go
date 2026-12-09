@@ -16,6 +16,13 @@ func Problem(err error) (int, api.Problem) {
 	problemType := "https://tripgo.example/problems/internal-error"
 
 	switch {
+	case errors.Is(err, trip.ErrValidation):
+		status = http.StatusBadRequest
+		code = "invalid_request"
+		title = "Invalid request"
+		detail = err.Error()
+		problemType = "https://tripgo.example/problems/invalid-request"
+
 	case errors.Is(err, trip.ErrTripNotFound):
 		status = http.StatusNotFound
 		code = "trip_not_found"
