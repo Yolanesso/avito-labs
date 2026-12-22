@@ -18,10 +18,19 @@ type tripMetrics interface {
 	Completed(context.Context, uuid.UUID)
 }
 
+type tripEvents interface {
+	Completed(context.Context, model.Trip)
+}
+
 type TripService struct {
 	repository tripRepository
 	txManager  txManager
 	metrics    tripMetrics
+	events     tripEvents
+}
+
+func (s *TripService) SetEvents(events tripEvents) {
+	s.events = events
 }
 
 func NewTripService(
@@ -56,5 +65,9 @@ func (s *TripService) Finish(
 	ctx context.Context,
 	tripID uuid.UUID,
 ) (model.Trip, error) {
-	return finish.New(s.repository, s.txManager, s.metrics).Run(ctx, tripID)
+	value, err := finish.New(s.repository, s.txManager, s.metrics).Run(ctx, tripID)
+	if err == nil && s.events != nil {
+		s.events.Completed(ctx, value)
+	}
+	return value, err
 }

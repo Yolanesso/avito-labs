@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -19,6 +20,8 @@ type Config struct {
 	ShutdownTimeout time.Duration
 	Database        DatabaseConfig
 	Positions       PositionsConfig
+	GRPCAddr        string
+	Broker          BrokerConfig
 }
 
 type HTTPTimeouts struct {
@@ -35,6 +38,8 @@ type PositionsConfig struct {
 	QueueSize       int
 	BatchSize       int
 	PushHTTPURL     string
+	PushGRPCAddr    string
+	PushTransport   string
 	RequestTimeout  time.Duration
 	RequestInterval time.Duration
 }
@@ -108,9 +113,25 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	grpcAddr, err := required("GRPC_ADDR")
+	if err != nil {
+		return Config{}, err
+	}
+	broker, err := loadBroker()
+	if err != nil {
+		return Config{}, err
+	}
+	if positions.PushTransport == "grpc" {
+		positions.PushGRPCAddr, err = required("PUSH_GRPC_ADDR")
+		if err != nil {
+			return Config{}, err
+		}
+	}
 
 	return Config{
 		HTTPAddr:        httpAddr,
+		GRPCAddr:        grpcAddr,
+		Broker:          broker,
 		HTTPTimeouts:    httpTimeouts,
 		LogLevel:        logLevel,
 		ShutdownTimeout: shutdownTimeout,
@@ -180,9 +201,93 @@ func loadPositions() (PositionsConfig, error) {
 			return PositionsConfig{}, fmt.Errorf("%s must be a positive integer", field.name)
 		}
 	}
-	cfg.PushHTTPURL, err = required("PUSH_HTTP_URL")
+	cfg.PushTransport = envOrDefault("PUSH_TRANSPORT", "grpc")
+	if cfg.PushTransport != "grpc" && cfg.PushTransport != "http" {
+		return PositionsConfig{}, fmt.Errorf("PUSH_TRANSPORT must be grpc or http")
+	}
+	cfg.PushHTTPURL = os.Getenv("PUSH_HTTP_URL")
+	if cfg.PushTransport == "http" && cfg.PushHTTPURL == "" {
+		return PositionsConfig{}, fmt.Errorf("PUSH_HTTP_URL is required for HTTP transport")
+	}
+	return cfg, nil
+}
+
+type BrokerConfig struct {
+	Brokers           []string
+	EventsTopic       string
+	CommandsTopic     string
+	DLQTopic          string
+	Group             string
+	RequestTimeout    time.Duration
+	ReconnectInterval time.Duration
+	RebalanceTimeout  time.Duration
+	ProcessTimeout    time.Duration
+	Workers           int
+	BatchSize         int
+}
+
+func loadBroker() (BrokerConfig, error) {
+	var cfg BrokerConfig
+	for _, field := range []struct {
+		name   string
+		target *string
+	}{
+		{"TRIP_EVENTS_TOPIC", &cfg.EventsTopic},
+		{"TRIP_COMMANDS_TOPIC", &cfg.CommandsTopic},
+		{"TRIP_COMMANDS_DLQ_TOPIC", &cfg.DLQTopic},
+		{"CONSUMER_GROUP", &cfg.Group},
+	} {
+		value, err := required(field.name)
+		if err != nil {
+			return BrokerConfig{}, err
+		}
+		*field.target = value
+	}
+	value, err := required("BROKER_BROKERS")
 	if err != nil {
-		return PositionsConfig{}, err
+		return BrokerConfig{}, err
+	}
+	for _, addr := range strings.Split(value, ",") {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			return BrokerConfig{}, fmt.Errorf("BROKER_BROKERS contains an empty address")
+		}
+		cfg.Brokers = append(cfg.Brokers, addr)
+	}
+	for _, field := range []struct {
+		name   string
+		target *time.Duration
+	}{
+		{"BROKER_REQUEST_TIMEOUT", &cfg.RequestTimeout},
+		{"CONSUMER_RECONNECT_INTERVAL", &cfg.ReconnectInterval},
+		{"CONSUMER_REBALANCE_TIMEOUT", &cfg.RebalanceTimeout},
+		{"CONSUMER_PROCESS_TIMEOUT", &cfg.ProcessTimeout},
+	} {
+		*field.target, err = duration(field.name)
+		if err != nil {
+			return BrokerConfig{}, err
+		}
+	}
+	for _, field := range []struct {
+		name   string
+		target *int
+	}{
+		{"CONSUMER_WORKERS", &cfg.Workers}, {"CONSUMER_BATCH_SIZE", &cfg.BatchSize},
+	} {
+		value, err := int32Value(field.name)
+		if err != nil {
+			return BrokerConfig{}, err
+		}
+		if value <= 0 {
+			return BrokerConfig{}, fmt.Errorf("%s must be positive", field.name)
+		}
+		*field.target = int(value)
+	}
+	if cfg.EventsTopic == cfg.CommandsTopic || cfg.CommandsTopic == cfg.DLQTopic || cfg.EventsTopic == cfg.DLQTopic {
+		return BrokerConfig{}, fmt.Errorf("broker topics must be distinct")
+	}
+	if time.Duration(cfg.BatchSize)*(cfg.ProcessTimeout+2*cfg.RequestTimeout) >= cfg.RebalanceTimeout {
+		return BrokerConfig{}, fmt.Errorf("CONSUMER_REBALANCE_TIMEOUT must exceed the worst-case batch processing budget")
 	}
 	return cfg, nil
 }

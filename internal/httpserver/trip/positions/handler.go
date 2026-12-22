@@ -47,19 +47,16 @@ func (h *Handler) Save(w http.ResponseWriter, r *http.Request, tripID uuid.UUID)
 		return
 	}
 	latitude, longitude := *request.Coordinates.Latitude, *request.Coordinates.Longitude
-	if latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180 {
-		response.InvalidRequest(w, r, "Coordinates are out of range")
-		return
-	}
-	if request.RecordedAt.After(h.now().Add(time.Minute)) {
-		response.InvalidRequest(w, r, "recorded_at is more than one minute in the future")
-		return
-	}
-	saved, err := h.service.Save(r.Context(), trip.Position{
+	position := trip.Position{
 		TripID:      tripID,
 		Coordinates: trip.Coordinates{Latitude: latitude, Longitude: longitude},
 		RecordedAt:  *request.RecordedAt,
-	})
+	}
+	if err := trip.ValidatePosition(position, h.now()); err != nil {
+		response.InvalidRequest(w, r, err.Error())
+		return
+	}
+	saved, err := h.service.Save(r.Context(), position)
 	if err != nil {
 		response.DomainError(w, r, err)
 		return
